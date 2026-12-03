@@ -107,21 +107,24 @@
 	string toLower(string s);
 	trackQueue searchArtist(playlist& pl, string sub);
 	int removeUnpopular(libraryList& lib, int threshold);
-	bool undoDelete2(delList& del,playlist& pl, libraryList& lib , int times);
+	bool undoDelete2(delList& del, history*& redoTop, playlist& pl, libraryList& lib, int times);
 	string dateToString(time_t t);
 	bool saveToFile(const string& name, playlist& pl, libraryList& lib);
 	void generateFile(const string& name, int n);
 	void compareSorts();
 	int readInt(string msg);
 	string readLine(string msg);
-	void redoDel(delList& del,  history& h, playlist& pl, libraryList& lib, int times2);
-	int extract(history& h);
+	void pushRedo(history*& top, int id);
+	int popRedo(history*& top);
+	void clearRedo(history*& top);
+	void redoDel(delList& del, history*& redoTop, playlist& pl, libraryList& lib, int times);
+	void freeDeleted(delList& del);
 	int main()
 	{
 		playlist pl = { nullptr, nullptr };
 		libraryList lib = { nullptr, nullptr };
 		delList del = { nullptr , nullptr };
-		history h = {NULL,nullptr };
+		history* redoTop = nullptr;   // redo stack: ids of tracks that were brought back by undo
 		srand(time(nullptr));
 		string fileName = "playlist.txt";
 		parse_file("playlist.txt", pl, lib);
@@ -184,7 +187,10 @@
 				else cout << t->T_ID << " | " << t->title << " | " << t->artist << endl;
 			}
 			else if (choice == 5) {
-				if (deleteTrack(del ,pl, lib, readInt("id: "))) cout << "deleted" << endl;
+				if (deleteTrack(del, pl, lib, readInt("id: "))) {
+					cout << "deleted" << endl;
+					clearRedo(redoTop);   // a new delete makes the old redo list invalid
+				}
 			}
 			else if (choice == 6) {
 				addToLibrary(pl, lib, readInt("id: "));
@@ -224,10 +230,10 @@
 			}
 			else if (choice == 13) {
 				int times1 = readInt("how many times u want to undo: ");
-				undoDelete2(del,pl, lib,times1);
+				undoDelete2(del, redoTop, pl, lib, times1);
 			}
 			else if (choice == 14) {
-				if (saveToFile("playlist.txt", pl, lib)) cout << "saved" << endl;
+				if (saveToFile(fileName, pl, lib)) cout << "saved to " << fileName << endl;
 			}
 			else if (choice == 15) {
 				compareSorts();
@@ -241,8 +247,7 @@
 			}
 			else if (choice == 17) {
 				int times2 = readInt("how many times: ");
-				redoDel(del,h,pl ,lib , times2);
-				
+				redoDel(del, redoTop, pl, lib, times2);
 			}
 			else if (choice != 0) {
 				cout << "wrong choice" << endl;
@@ -250,6 +255,8 @@
 		}
 
 		freeAll(pl, lib);
+		freeDeleted(del);
+		clearRedo(redoTop);
 		return 0;
 	}
 	string trim(string s) {
@@ -412,10 +419,18 @@
 			string rest = line.substr(1);
 
 			if (line[0] == '-') {
-				int id = stoi(getField(rest, 0));
+				int id, duration;
+				try {
+					id = stoi(getField(rest, 0));
+					duration = stoi(getField(rest, 3));
+				}
+				catch (...) {   // stoi throws if the text is not a number
+					cout << "bad line skipped: " << line << endl;
+					current = nullptr;
+					continue;
+				}
 				string title = getField(rest, 1);
 				string artist = getField(rest, 2);
-				int  duration = stoi(getField(rest, 3));
 				time_t date = parseDate(getField(rest, 4));
 				if (findTrack(pl, id) != nullptr) {
 					cout << "the Track is already in the playlist.Skipping this track." << endl;
@@ -688,7 +703,7 @@
 			n = n->next;
 		}
 		if (n == nullptr) {
-			cout << "tarck " << id << " is not in the library." << endl;
+			cout << "track " << id << " is not in the library." << endl;
 			return false;
 		}
 
@@ -726,7 +741,7 @@
 		Track* t = findTrack(pl, id);
 
 		if (t == nullptr) {
-			cout << "Track " << id << "wasnt found in the playlist" << endl;
+			cout << "Track " << id << " wasn't found in the playlist" << endl;
 			return false;
 		}
 
@@ -959,14 +974,17 @@
 	// 13 undo (pop)
 
 	
-	bool undoDelete2(delList& del,playlist& pl, libraryList& lib,int times) {
-		while (times > 0  && del.head != nullptr) {
+	bool undoDelete2(delList& del, history*& redoTop, playlist& pl, libraryList& lib, int times) {
+		while (times > 0) {
 			if (del.tail == nullptr) {
 				cout << "nothing to undo" << endl;
 				return false;
 			}
+			// pop the last deleted node from the end of the list
 			deletedDoublyNodes* dt = del.tail;
 			del.tail = del.tail->prev;
+			if (del.tail != nullptr) del.tail->next = nullptr;
+			else del.head = nullptr;      // list is empty now (this was the crash)
 			Track* t = dt->track;
 			if (findTrack(pl, t->T_ID) != nullptr) {
 				cout << "cant undo, track " << t->T_ID << " already exists" << endl;
@@ -1015,6 +1033,7 @@
 				}
 			}
 			cout << "track " << t->T_ID << " is back" << endl;
+			pushRedo(redoTop, t->T_ID);   // remember it so redo can delete it again
 			delete dt;
 			times--;
 		}
@@ -1189,24 +1208,52 @@
 		getline(cin, line);
 		return trim(line);
 	}
-	int extract(history* h) {
+	// 17 redo (stack of track ids)
+	// undo pushes the id of the track it brought back,
+	// redo pops that id and deletes the track again.
 
-		if (h->tid == -1) {
-			return -1;
-		}
-		history* curr = h;
-		while (curr != nullptr) {
-			curr = curr->next;
-		}
-		return curr->tid;
+	void pushRedo(history*& top, int id) {
+		history* n = new history;
+		n->tid = id;
+		n->next = top;
+		top = n;
 	}
-	void redoDel(delList& del,history* h, playlist& pl, libraryList& lib, int times2){
-		int id = extract(h);
-		do{
-			
-			deleteTrack(del, pl, lib, id);
-			id = extract(h);
-			times2--;
-		} while (times2 > 0 && h->tid < 0);
 
+	int popRedo(history*& top) {
+		if (top == nullptr) return -1;   // stack is empty
+		history* n = top;
+		int id = n->tid;
+		top = top->next;
+		delete n;
+		return id;
+	}
+
+	void clearRedo(history*& top) {
+		while (top != nullptr) popRedo(top);
+	}
+
+	void redoDel(delList& del, history*& redoTop, playlist& pl, libraryList& lib, int times) {
+		while (times > 0) {
+			int id = popRedo(redoTop);
+			if (id == -1) {
+				cout << "nothing to redo" << endl;
+				return;
+			}
+			if (deleteTrack(del, pl, lib, id))
+				cout << "track " << id << " deleted again" << endl;
+			times--;
+		}
+	}
+
+	// free the tracks that are still waiting in the undo list
+	void freeDeleted(delList& del) {
+		deletedDoublyNodes* d = del.head;
+		while (d != nullptr) {
+			deletedDoublyNodes* nextNode = d->next;
+			freeTrack(d->track);
+			delete d->libNode;   // deleting nullptr is safe
+			delete d;
+			d = nextNode;
+		}
+		del.head = del.tail = nullptr;
 	}
