@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="MusicPlaylist.vcxproj" Id="532ed393-beb7-49f9-ae7f-8ae9bf4bd0ab" />
+</Solution>
